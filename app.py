@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-B52 MD5 Predictor API v3 — Chạy trên Render
+B52 MD5 Predictor API v5 (BMA + Kiểm định) — Chạy trên Render
 Endpoints:
-  - GET  /                : thông tin API & danh sách endpoint
-  - GET  /api/history     : lấy lịch sử phiên từ API B52 MD5 gốc
-  - GET/POST /api/hu      : dự đoán phiên kế tiếp
-  - GET/POST /api/thongke : thống kê đúng / sai & danh sách phiên
+  - GET       /             : thông tin API & danh sách endpoint
+  - GET       /api/history  : lấy lịch sử phiên từ API gốc
+  - GET/POST  /api/md5      : dự đoán phiên kế tiếp (thuật toán v5)
+  - GET/POST  /api/thongke  : thống kê đúng / sai & danh sách phiên
 """
 
 import json
@@ -18,19 +18,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 from flask import Flask, Response, jsonify, request
 
-from thuat_toan_v3 import (
-    DECAY,
-    PREDICTORS,
-    WARMUP,
-    Tables,
-    _ensemble,
-    _weights_from_stats,
-    analyze,
-    dice_to_total,
-    find_records,
-    norm_history,
-    predict_one,
-    token_to_result,
+from thuattoanv2 import (
+    MoHinh,
+    T,
+    X,
+    chuan_hoa,
+    doc_phien,
+    parse_chuoi,
 )
 
 # ═══════════════════════════════════════════════════════
@@ -57,7 +51,7 @@ logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
-log = logging.getLogger("b52-md5-api")
+log = logging.getLogger("b52-md5-v5")
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
@@ -84,7 +78,7 @@ def handle_404(_: Exception):
         {
             "success": False,
             "error": "Not Found",
-            "endpoints": ["/", "/api/history", "/api/hu", "/api/thongke"],
+            "endpoints": ["/", "/api/history", "/api/md5", "/api/thongke"],
         },
         status=404,
     )
@@ -184,8 +178,8 @@ def _extract_dice(item: Dict[str, Any]) -> Tuple[List[int], Optional[int]]:
             tot = int(raw_tot)
         except Exception:
             tot = None
-    if tot is None:
-        tot = dice_to_total(dices) if len(dices) == 3 else dice_to_total(item)
+    if tot is None and len(dices) == 3:
+        tot = sum(dices)
 
     return dices, tot
 
@@ -198,48 +192,44 @@ def _format_ket_qua_label(tx_char: str, raw_res: Any = None) -> str:
         if s in ("xỉu", "xiu", "x", "small", "s", "0"):
             return "Xỉu"
         return raw_res.strip()
-    return "Tài" if tx_char == "T" else "Xỉu"
+    return "Tài" if tx_char == T else "Xỉu"
 
 
 def _extract_upstream_rows(payload: Any) -> List[Dict[str, Any]]:
-    records = find_records(payload)
-    if not records:
-        if isinstance(payload, list):
-            records = payload
-        elif isinstance(payload, dict):
-            for k in ("data", "history", "list", "items", "records", "sessions", "result"):
-                if isinstance(payload.get(k), list):
-                    records = payload[k]
-                    break
+    records = doc_phien(payload)
+    raw_items: List[Dict[str, Any]] = []
 
-    if not records or not isinstance(records, list):
-        return []
+    def _collect_dicts(o: Any):
+        if isinstance(o, dict):
+            raw_items.append(o)
+            for v in o.values():
+                _collect_dicts(v)
+        elif isinstance(o, list):
+            for v in o:
+                _collect_dicts(v)
 
-    parsed: List[Dict[str, Any]] = []
-    for idx, item in enumerate(records):
-        if not isinstance(item, dict):
-            continue
-        phien_val = _parse_phien_num(_pick_key(item, PHIEN_KEYS), idx)
+    _collect_dicts(payload)
+
+    meta_by_id: Dict[str, Dict[str, Any]] = {}
+    for idx, item in enumerate(raw_items):
+        pid = _parse_phien_num(_pick_key(item, PHIEN_KEYS), idx)
         dices, tot = _extract_dice(item)
         raw_res = _pick_key(item, RESULT_KEYS)
-        tx = token_to_result(raw_res)
+        tx = chuan_hoa(raw_res)
         if tx is None and tot is not None:
-            tx = "T" if tot >= 11 else "X"
-        if tx not in ("T", "X"):
+            tx = T if tot >= 11 else X
+        if tx not in (T, X):
             continue
-
         if tot is None and len(dices) == 3:
             tot = sum(dices)
-
         d1 = dices[0] if len(dices) >= 1 else None
         d2 = dices[1] if len(dices) >= 2 else None
         d3 = dices[2] if len(dices) >= 3 else None
         chi_tiet_str = f"{d1}-{d2}-{d3}" if (d1 is not None and d2 is not None and d3 is not None) else ""
         thoi_gian = str(_pick_key(item, TIME_KEYS) or "")
         md5_val = _pick_key(item, MD5_KEYS)
-
-        row_obj: Dict[str, Any] = {
-            "phien": phien_val,
+        meta_by_id[str(pid)] = {
+            "phien": pid,
             "xuc_xac": dices,
             "xuc_xac1": d1,
             "xuc_xac2": d2,
@@ -249,10 +239,42 @@ def _extract_upstream_rows(payload: Any) -> List[Dict[str, Any]]:
             "thoi_gian": thoi_gian,
             "tx": tx,
             "chi_tiet_str": chi_tiet_str,
+            "xx_tuple": tuple(dices) if len(dices) == 3 else None,
+            **({"md5": str(md5_val)} if md5_val else {}),
         }
-        if md5_val:
-            row_obj["md5"] = str(md5_val)
-        parsed.append(row_obj)
+
+    parsed: List[Dict[str, Any]] = []
+    if records:
+        for idx, r in enumerate(records):
+            pid = _parse_phien_num(r.get("id"), idx)
+            m = meta_by_id.get(str(pid))
+            if m:
+                parsed.append(dict(m))
+            else:
+                tx = r["kq"]
+                xx = r.get("xx")
+                tot = r.get("tong")
+                dices = list(xx) if xx and len(xx) == 3 else []
+                if tot is None and len(dices) == 3:
+                    tot = sum(dices)
+                d1 = dices[0] if len(dices) >= 1 else None
+                d2 = dices[1] if len(dices) >= 2 else None
+                d3 = dices[2] if len(dices) >= 3 else None
+                parsed.append({
+                    "phien": pid,
+                    "xuc_xac": dices,
+                    "xuc_xac1": d1,
+                    "xuc_xac2": d2,
+                    "xuc_xac3": d3,
+                    "tong": tot,
+                    "ket_qua": _format_ket_qua_label(tx),
+                    "thoi_gian": "",
+                    "tx": tx,
+                    "chi_tiet_str": f"{d1}-{d2}-{d3}" if len(dices) == 3 else "",
+                    "xx_tuple": tuple(dices) if len(dices) == 3 else None,
+                })
+    else:
+        parsed = list(meta_by_id.values())
 
     if parsed and all(isinstance(r["phien"], int) for r in parsed):
         parsed.sort(key=lambda r: r["phien"])
@@ -294,7 +316,7 @@ def _fetch_history(force: bool = False) -> Tuple[Optional[List[Dict[str, Any]]],
             payload = resp.json()
             rows = _extract_upstream_rows(payload)
             if not rows:
-                last_err = "Không trích xuất được dữ liệu phiên hợp lệ từ JSON B52 MD5"
+                last_err = "Không trích xuất được dữ liệu phiên hợp lệ từ JSON upstream"
                 break
 
             if len(rows) > TARGET_SESSIONS:
@@ -316,7 +338,7 @@ def _fetch_history(force: bool = False) -> Tuple[Optional[List[Dict[str, Any]]],
 
 
 # ═══════════════════════════════════════════════════════
-# DỰ ĐOÁN & THỐNG KÊ
+# DỰ ĐOÁN & THỐNG KÊ (THUẬT TOÁN v5)
 # ═══════════════════════════════════════════════════════
 def _next_phien(last_phien: Any) -> Any:
     if isinstance(last_phien, int):
@@ -327,17 +349,24 @@ def _next_phien(last_phien: Any) -> Any:
     return None
 
 
-def _build_hu_payload(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _fit_v5(rows: List[Dict[str, Any]]) -> MoHinh:
+    labels = [r["tx"] for r in rows]
+    tongs = [r.get("tong") for r in rows]
+    xx = [r.get("xx_tuple") for r in rows]
+    m = MoHinh()
+    m.hoc_day_du(labels, tongs, xx, 0, danh_gia=True)
+    return m
+
+
+def _build_md5_payload(rows: List[Dict[str, Any]], model: Optional[MoHinh] = None) -> Dict[str, Any]:
     last_row = rows[-1]
     seq = [r["tx"] for r in rows]
-    totals = [r.get("tong") for r in rows]
-    full = analyze(seq, totals)
+    m = model if model is not None else _fit_v5(rows)
+    kq = m.du_doan()
 
-    side = full.get("du_doan") or ("T" if (full.get("p_tai") or 0.5) >= 0.5 else "X")
-    du_doan_str = "TAI" if side == "T" else "XIU"
-    conf_pct = round(float(full.get("xac_suat") or 0.5) * 100, 1)
-
-    ket_qua_upper = "TÀI" if last_row["tx"] == "T" else "XỈU"
+    du_doan_str = "TAI" if kq["nhan"] == T else "XIU"
+    conf_pct = round(float(kq["tin_cay"]) * 100.0 + 50.0, 1) if kq["tin_cay"] > 0 else round(float(kq["p"]) * 100.0, 1)
+    ket_qua_upper = "TÀI" if last_row["tx"] == T else "XỈU"
     cau_str = "".join(seq[-15:])
 
     return {
@@ -352,41 +381,30 @@ def _build_hu_payload(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def _build_thongke_payload(rows: List[Dict[str, Any]], hu_payload: Dict[str, Any]) -> Dict[str, Any]:
+def _build_thongke_payload(rows: List[Dict[str, Any]], md5_payload: Dict[str, Any]) -> Dict[str, Any]:
     seq = [r["tx"] for r in rows]
-    totals = [r.get("tong") for r in rows]
-    tb = Tables()
-    warm = WARMUP if len(seq) >= 180 else min(WARMUP, max(8, len(seq) // 3))
-    stats_per = dict((n, [0.0, 0.0, 0.0, 0.0]) for n in PREDICTORS)
+    tongs = [r.get("tong") for r in rows]
+    xx = [r.get("xx_tuple") for r in rows]
 
+    m = MoHinh()
     correct = 0
     wrong = 0
     history_evals: List[Dict[str, Any]] = []
 
     for i, r in enumerate(rows):
         actual = r["tx"]
-        tot_prev = totals[i - 1] if i > 0 else None
-
-        if i >= warm and len(tb.seq) >= 8:
-            preds = {}
-            for name in PREDICTORS:
-                got = predict_one(name, tb, tot_prev)
-                if got is not None:
-                    preds[name] = got
-
-            weights = _weights_from_stats(stats_per)
-            p_t, _ = _ensemble(preds, weights, tb)
-            pred_side = "T" if p_t >= 0.5 else "X"
-            pred_label = "TAI" if pred_side == "T" else "XIU"
-            actual_label = "TAI" if actual == "T" else "XIU"
-
+        if i >= 15:
+            kq = m.du_doan()
+            pred_side = kq["nhan"]
+            pred_label = "TAI" if pred_side == T else "XIU"
+            actual_label = "TAI" if actual == T else "XIU"
             is_hit = pred_side == actual
             if is_hit:
                 correct += 1
             else:
                 wrong += 1
 
-            ti_le = round(max(50.0, min(95.0, abs(p_t - 0.5) * 100 + 50.0)), 1)
+            ti_le = round(max(50.0, min(99.0, float(kq["tin_cay"]) * 100.0 + 50.0)), 1)
             history_evals.append({
                 "phien du doan": r["phien"],
                 "du_doan": pred_label,
@@ -394,22 +412,14 @@ def _build_thongke_payload(rows: List[Dict[str, Any]], hu_payload: Dict[str, Any
                 "kết quả": f"{actual_label} {'✅️' if is_hit else '❌️'}",
             })
 
-            for name, (p, _n) in preds.items():
-                hit = 1.0 if ((p >= 0.5 and actual == "T") or (p < 0.5 and actual == "X")) else 0.0
-                s = stats_per[name]
-                s[0] += hit
-                s[1] += 1.0
-                s[2] += hit * (DECAY ** (len(seq) - i))
-                s[3] += DECAY ** (len(seq) - i)
-
-        tb.add(actual, totals[i])
+        m.hoc_day_du([actual], [tongs[i]], [xx[i]], danh_gia_tu=0, danh_gia=(i >= 15))
 
     danh_sach: List[Dict[str, Any]] = []
-    if hu_payload.get("phien du doan") is not None:
+    if md5_payload.get("phien du doan") is not None:
         danh_sach.append({
-            "phien du doan": hu_payload["phien du doan"],
-            "du_doan": hu_payload["du_doan"],
-            "ti_le": hu_payload["ti_le"],
+            "phien du doan": md5_payload["phien du doan"],
+            "du_doan": md5_payload["du_doan"],
+            "ti_le": md5_payload["ti_le"],
             "kết quả": "Đang chờ ⏳",
         })
 
@@ -417,7 +427,7 @@ def _build_thongke_payload(rows: List[Dict[str, Any]], hu_payload: Dict[str, Any
         danh_sach.append(item)
 
     total_evaluated = correct + wrong
-    ty_le_dung = round((correct / total_evaluated) * 100, 1) if total_evaluated > 0 else 0.0
+    ty_le_dung = round((correct / total_evaluated) * 100.0, 1) if total_evaluated > 0 else 0.0
 
     return {
         "tong_phien": len(rows),
@@ -428,6 +438,33 @@ def _build_thongke_payload(rows: List[Dict[str, Any]], hu_payload: Dict[str, Any
     }
 
 
+def _rows_from_post_body(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw_hist = body.get("history") or body.get("result") or body.get("seq") or ""
+    seq = parse_chuoi(raw_hist) if not isinstance(raw_hist, list) else [
+        c for x in raw_hist for c in ([chuan_hoa(x)] if chuan_hoa(x) else [])
+    ]
+    if not seq and isinstance(raw_hist, str):
+        seq = [c for c in (chuan_hoa(tok) for tok in raw_hist.split()) if c]
+    if not seq:
+        return []
+    return [
+        {
+            "phien": body.get("phien", i + 1),
+            "xuc_xac": [],
+            "xuc_xac1": None,
+            "xuc_xac2": None,
+            "xuc_xac3": None,
+            "tong": body.get("tong"),
+            "ket_qua": _format_ket_qua_label(ch),
+            "thoi_gian": "",
+            "tx": ch,
+            "chi_tiet_str": str(body.get("chi_tiet") or ""),
+            "xx_tuple": None,
+        }
+        for i, ch in enumerate(seq)
+    ]
+
+
 # ═══════════════════════════════════════════════════════
 # ROUTES
 # ═══════════════════════════════════════════════════════
@@ -436,11 +473,11 @@ def home():
     return _json_response(
         {
             "status": "online",
-            "game": "b52-md5",
+            "algorithm": "v5-bma-kiem-dinh",
             "upstream": UPSTREAM_URL,
             "endpoints": {
                 "history": "/api/history",
-                "hu": "/api/hu",
+                "md5": "/api/md5",
                 "thongke": "/api/thongke",
             },
         }
@@ -481,75 +518,43 @@ def api_history():
     return _json_response(out)
 
 
-@app.route("/api/hu", methods=["GET", "POST"])
-def api_hu():
+@app.route("/api/md5", methods=["GET", "POST"])
+def api_md5():
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
-        raw_hist = body.get("history") or body.get("result") or body.get("seq") or ""
-        seq = norm_history(raw_hist if isinstance(raw_hist, list) else [str(raw_hist)])
-        if not seq:
+        rows = _rows_from_post_body(body)
+        if not rows:
             return _json_response({"success": False, "error": "Thiếu hoặc sai dữ liệu 'history'"}, status=400)
-        rows = [
-            {
-                "phien": body.get("phien", i + 1),
-                "xuc_xac": [],
-                "xuc_xac1": None,
-                "xuc_xac2": None,
-                "xuc_xac3": None,
-                "tong": body.get("tong"),
-                "ket_qua": _format_ket_qua_label(ch),
-                "thoi_gian": "",
-                "tx": ch,
-                "chi_tiet_str": str(body.get("chi_tiet") or ""),
-            }
-            for i, ch in enumerate(seq)
-        ]
-        return _json_response(_build_hu_payload(rows))
+        return _json_response(_build_md5_payload(rows))
 
     force = request.args.get("force") == "1"
     rows, src = _fetch_history(force=force)
     if rows is None:
         return _json_response({"success": False, "error": src}, status=502)
 
-    return _json_response(_build_hu_payload(rows))
+    return _json_response(_build_md5_payload(rows))
 
 
 @app.route("/api/thongke", methods=["GET", "POST"])
 def api_thongke():
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
-        raw_hist = body.get("history") or body.get("result") or body.get("seq") or ""
-        seq = norm_history(raw_hist if isinstance(raw_hist, list) else [str(raw_hist)])
-        if not seq:
+        rows = _rows_from_post_body(body)
+        if not rows:
             return _json_response({"success": False, "error": "Thiếu hoặc sai dữ liệu 'history'"}, status=400)
-        rows = [
-            {
-                "phien": i + 1,
-                "xuc_xac": [],
-                "xuc_xac1": None,
-                "xuc_xac2": None,
-                "xuc_xac3": None,
-                "tong": None,
-                "ket_qua": _format_ket_qua_label(ch),
-                "thoi_gian": "",
-                "tx": ch,
-                "chi_tiet_str": "",
-            }
-            for i, ch in enumerate(seq)
-        ]
-        hu = _build_hu_payload(rows)
-        return _json_response(_build_thongke_payload(rows, hu))
+        md5_res = _build_md5_payload(rows)
+        return _json_response(_build_thongke_payload(rows, md5_res))
 
     force = request.args.get("force") == "1"
     rows, src = _fetch_history(force=force)
     if rows is None:
         return _json_response({"success": False, "error": src}, status=502)
 
-    hu = _build_hu_payload(rows)
-    return _json_response(_build_thongke_payload(rows, hu))
+    md5_res = _build_md5_payload(rows)
+    return _json_response(_build_thongke_payload(rows, md5_res))
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    log.info("Starting B52 MD5 API on port %d (upstream=%s)", port, UPSTREAM_URL)
+    log.info("Starting B52 MD5 v5 API on port %d (upstream=%s)", port, UPSTREAM_URL)
     app.run(host="0.0.0.0", port=port, debug=False)
