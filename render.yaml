@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: b52-md5-predictor-api
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --workers 1 --timeout 60 app:app --bind 0.0.0.0:$PORT
+    envVars:
+      - key: B52_MD5_UPSTREAM
+        value: https://julian-obtain-deleted-chair.trycloudflare.com/b52/his/md5
+      - key: TX_CACHE_TTL
+        value: "5"
+      - key: TX_TARGET_SESSIONS
+        value: "400"
